@@ -32,45 +32,6 @@ const HEADERS = [
   'interior_design', 'cylinders'
 ];
 
-// 🎯 **ユーザ指定：完全マッピングテーブル**
-const VALUE_TRANSLATIONS = {
-  // カテゴリ
-  'cabriolet/ roadster': 'カブリオレ/ロードスター',
-  'estate car': 'ステーションワゴン',
-  'off-road vehicle/ pickup truck/suv': 'オフロード車/ピックアップトラック/SUV',
-  'saloon': 'セダン',
-  'small car': '小型車',
-  'sports car/coupe': 'スポーツカー/クーペ',
-  'van/minibus': 'バン/ミニバス',
-  'other': 'その他',
-
-  // 燃料
-  'petrol': 'ガソリン',
-  'diesel': 'ディーゼル',
-  'electric': '電気',
-  'ethanol (ffv, e85, etc.)': 'エタノール（FFV、E85など）',
-  'hybrid (diesel/electric)': 'ハイブリッド（ディーゼル/電気）',
-  'hybrid (petrol/electric)': 'ハイブリッド（ガソリン/電気）',
-  'hydrogen': '水素',
-  'lpg': 'LPG（液化石油ガス）',
-  'natural gas': '天然ガス',
-  'plug-in hybrid': 'プラグインハイブリッド',
-
-  // 駆動方式
-  'all wheel drive': '四輪駆動',
-  'front wheel drive': '前輪駆動',
-  'rear wheel drive': '後輪駆動',
-  'internal combustion engine': '内燃機関',
-
-  // トランスミッション
-  'automatic': 'オートマチック',
-  'semi-automatic': 'セミオートマチック',
-  'manual gearbox': 'マニュアルギアボックス',
-
-  // 車両状態
-  'used vehicle': '中古車',
-  'accident-free': '事故歴なし'
-};
 
 const BATCH_SIZE = 50;
 const SAVE_INTERVAL = 10;
@@ -129,14 +90,19 @@ if (carList.length === 0) process.exit(1);
 console.log(`🔑 ScraperAPI使用: proxy.scraperapi.com:8002`);
 
 let currentContext = null;
+let currentUserDataDir = null;
 let successCount = 0;
 let saveCount = 0;
+
+// Single persistent browser context folder
+const PERSISTENT_USER_DATA_DIR = path.join(outputDir, 'browser_context');
 
 const csvFilePath = path.resolve(outputDir, `mobilede_output_${Date.now()}.csv`);
 let isFirstWrite = true;
 const progressFilePath = path.resolve(outputDir, 'progress.json');
 
 loadFailedUrls();
+
 
 function loadProgress() {
   try {
@@ -237,38 +203,9 @@ async function extractCarDetails(page) {
 }
 
 function carToCsvRow(car) {
-  // 🎯 値のみ日本語変換
-  const translatedCar = {};
-  HEADERS.forEach(header => {
-    let value = car[header] ?? '';
-    if (typeof value === 'string') {
-      const lowerValue = value.toLowerCase().trim();
-      
-      // 完全一致
-      if (VALUE_TRANSLATIONS[lowerValue]) {
-        translatedCar[header] = VALUE_TRANSLATIONS[lowerValue];
-      }
-      // 部分一致
-      else {
-        for (const [enKey, jpValue] of Object.entries(VALUE_TRANSLATIONS)) {
-          if (lowerValue.includes(enKey.split('/')[0].toLowerCase().trim())) {
-            translatedCar[header] = jpValue;
-            break;
-          }
-        }
-      }
-      
-      // 変換なし
-      if (!translatedCar[header]) {
-        translatedCar[header] = value;
-      }
-    } else {
-      translatedCar[header] = value;
-    }
-  });
-  
+  // Store data as-is without translation
   return HEADERS.map(header => {
-    let value = translatedCar[header];
+    let value = car[header] ?? '';
     const str = String(value).replace(/"/g, '""');
     return /[,\"\n]/.test(str) ? `"${str}"` : str;
   }).join(',');
@@ -280,12 +217,34 @@ function appendCarToCsv(car) {
     if (isFirstWrite) {
       fs.writeFileSync(csvFilePath, '\ufeff' + HEADERS.join(',') + '\n' + row + '\n', 'utf8');
       isFirstWrite = false;
-      console.log(`📄 CSV開始（${HEADERS.length}項目・日本語値変換）`);
+      console.log(`📄 CSV開始（${HEADERS.length}項目）`);
     } else {
       fs.appendFileSync(csvFilePath, row + '\n', 'utf8');
     }
   } catch (e) {
     console.error('CSV書き込みエラー:', e.message);
+  }
+}
+
+async function clearBrowserState(context) {
+  if (!context) return;
+  try {
+    console.log('🧹 ブラウザ状態をクリア中...');
+    // Clear cookies
+    await context.clearCookies().catch(() => {});
+    // Clear permissions
+    await context.clearPermissions().catch(() => {});
+    // Clear all pages' storage
+    const pages = context.pages();
+    for (const page of pages) {
+      await page.evaluate(() => {
+        localStorage.clear();
+        sessionStorage.clear();
+      }).catch(() => {});
+    }
+    console.log('✅ ブラウザ状態クリア完了');
+  } catch (e) {
+    console.warn('⚠️ ブラウザ状態クリアエラー:', e.message);
   }
 }
 
@@ -311,14 +270,26 @@ async function safeCloseContext() {
 async function getOrCreateContext() {
   if (currentContext) return { context: currentContext };
   
-  const userDataDir = path.join(outputDir, `tmp_ctx_${Date.now()}_${Math.random().toString(36).slice(2)}`);
-  if (fs.existsSync(userDataDir)) fs.rmSync(userDataDir, { recursive: true, force: true });
-  fs.mkdirSync(userDataDir, { recursive: true });
+  // Use single persistent folder instead of creating new ones
+  const userDataDir = PERSISTENT_USER_DATA_DIR;
+  if (!fs.existsSync(userDataDir)) {
+    fs.mkdirSync(userDataDir, { recursive: true });
+  }
   
   const result = await launchBrowserWithProxy(userDataDir);
   currentContext = result.context;
-  console.log(`🆕 コンテキスト作成: ScraperAPI`);
+  currentUserDataDir = userDataDir;
+  console.log(`🆕 コンテキスト作成: ScraperAPI (再利用可能フォルダ)`);
   return result;
+}
+
+async function resetBrowserContext() {
+  // Clear browser state and close context, then create a new one
+  if (currentContext) {
+    await clearBrowserState(currentContext);
+    await safeCloseContext();
+  }
+  // Context will be recreated on next getOrCreateContext() call
 }
 
 async function launchBrowserWithProxy(userDataDir) {
@@ -391,7 +362,7 @@ async function fetchCarDataWithRetry(car, currentIndex) {
         console.warn(`🚫 コンテンツなし (${consecutiveEmpty}/${MAX_CONSECUTIVE_EMPTY})`);
         await detailPage.close();
         if (consecutiveEmpty >= MAX_CONSECUTIVE_EMPTY) {
-          await safeCloseContext();
+          await resetBrowserContext();
         }
         await sleep(5000);
         continue;
@@ -412,7 +383,7 @@ async function fetchCarDataWithRetry(car, currentIndex) {
       console.warn(`💥 ScraperAPIエラー: ${e.message}`);
       await detailPage?.close().catch(() => {});
       if (e.message.includes('TIMED_OUT') || e.message.includes('net::ERR')) {
-        await safeCloseContext();
+        await resetBrowserContext();
       }
       await sleep(5000);
     }
@@ -434,7 +405,7 @@ async function fetchCarDataWithRetry(car, currentIndex) {
 
   await logNetworkIp();
   const startIndex = loadProgress();
-  console.log(`📍 開始: ${startIndex}/${carList.length} (英語ヘッダー+日本語値)`);
+  console.log(`📍 開始: ${startIndex}/${carList.length}`);
 
   try {
     for (let i = startIndex; i < carList.length; i++) {
@@ -459,7 +430,7 @@ async function fetchCarDataWithRetry(car, currentIndex) {
       
       if ((i + 1) % BATCH_SIZE === 0) {
         console.log('🔄 定期リフレッシュ');
-        await safeCloseContext();
+        await resetBrowserContext();
       }
       
       await sleep(3000 + Math.random() * 3000);
@@ -468,6 +439,16 @@ async function fetchCarDataWithRetry(car, currentIndex) {
     await safeCloseContext();
     saveProgress(carList.length);
     saveFailedUrls();
+    
+    // Clean up persistent browser context folder (optional - comment out if you want to keep it)
+    if (fs.existsSync(PERSISTENT_USER_DATA_DIR)) {
+      try {
+        fs.rmSync(PERSISTENT_USER_DATA_DIR, { recursive: true, force: true });
+        console.log('🧹 ブラウザコンテキストフォルダを削除しました');
+      } catch (e) {
+        console.warn('⚠️  ブラウザコンテキストフォルダ削除エラー:', e.message);
+      }
+    }
   }
   
   console.log(`\n🎉 処理完了！`);
