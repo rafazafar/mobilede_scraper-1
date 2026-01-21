@@ -2,6 +2,13 @@ import 'dotenv/config';
 import { chromium } from 'playwright';
 import fs from 'fs';
 import path from 'path';
+import { publicIpv4 } from 'public-ip';
+
+// Log Network IP using 'public-ip' lib
+async function logNetworkIp() {
+  const ip = await publicIpv4();
+  console.log('Network IP:', ip);
+}
 
 // ScraperAPI設定
 const SCRAPERAPI_KEY = process.env.SCRAPERAPI_KEY;
@@ -424,6 +431,8 @@ async function fetchCarDataWithRetry(car, currentIndex) {
 
 // 🎯 メイン実行
 (async () => {
+
+  await logNetworkIp();
   const startIndex = loadProgress();
   console.log(`📍 開始: ${startIndex}/${carList.length} (英語ヘッダー+日本語値)`);
 

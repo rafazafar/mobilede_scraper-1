@@ -5,16 +5,14 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const [,, modelName, modelCode] = process.argv;
+const [,, modelName, modelCode, proxyArg] = process.argv;
 
-// ScraperAPI設定
-const SCRAPERAPI_KEY = process.env.SCRAPERAPI_KEY;
-if (!SCRAPERAPI_KEY) {
-  console.error('[ERROR] SCRAPERAPI_KEY environment variable is not set');
-  process.exit(1);
+// プロキシ設定（オプション）
+// batchRunner.jsから渡されたプロキシを使用、なければ直接接続
+let proxyServer = null;
+if (proxyArg) {
+  proxyServer = proxyArg;
 }
-// ScraperAPIプロキシエンドポイント（HTTPS用）
-const SCRAPERAPI_PROXY = `http://scraperapi:${SCRAPERAPI_KEY}@proxy.scraperapi.com:8002`;
 
 const outputDir = path.join(__dirname, 'input');
 const progressDir = path.join(__dirname, 'extraction_progress');
@@ -55,7 +53,7 @@ async function extractCarDataFromPage(page) {
   const launchOptions = {
     channel: 'chrome',
     headless: false,
-    proxy: { server: SCRAPERAPI_PROXY }
+    // proxy: { server: SCRAPERAPI_PROXY }
   };
 
   console.log(`\n=== ${modelName} (${modelCode}) のスクレイピング開始 ===`);
