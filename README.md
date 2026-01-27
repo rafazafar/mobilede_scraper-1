@@ -14,6 +14,15 @@ Mobile.de の検索結果から詳細ページの URL を抽出し、その詳�
 - `batchRunner.js`  
   複数の車種モデルを並列で処理するオーケストレーターです。
 
+## 状態管理 (SQLite)
+
+本プロジェクトは **ローカルの SQLite ファイル (`state.db`)** に進捗・URL一覧などの状態を保存します（後で本番DBに置き換えやすい形）。
+
+- **Stage 1**: `stage1_progress` / `listings` に保存
+- **Stage 2**: `stage2_progress` / `car_details` に保存
+
+※ 以前の `input/` と `extraction_progress/` は **レガシー**（今は使用しません）。
+
 
 ## 前提環境
 
@@ -81,6 +90,9 @@ npm install
 ```bash
 # Recommended: Run full pipeline automatically (Stage 1 → Stage 2)
 node batchRunner.js
+
+# Control max concurrent Playwright browsers (Stage 1)
+MAX_PLAYWRIGHT_BROWSERS=2 node batchRunner.js
 
 # Or, run stages individually:
 # Stage 1: Extract detail URLs (single model)

@@ -1,6 +1,7 @@
 {
   "type": "module",
   "dependencies": {
+    "better-sqlite3": "^12.4.1",
     "dotenv": "^16.4.5",
     "mysql": "^2.18.1",
     "p-limit": "^7.1.1",

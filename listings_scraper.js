@@ -1,16 +1,11 @@
 import 'dotenv/config';
 import { chromium } from 'playwright';
-import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { getDb } from './db/index.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const [,, modelName, modelCode] = process.argv;
-
-const outputDir = path.join(__dirname, 'input');
-const progressDir = path.join(__dirname, 'extraction_progress');
-if (!fs.existsSync(outputDir)) fs.mkdirSync(outputDir, { recursive: true });
-if (!fs.existsSync(progressDir)) fs.mkdirSync(progressDir, { recursive: true });
 
 const SEARCH_URL_BASE =
   'https://suchen.mobile.de/fahrzeuge/search.html?con=USED&dam=false&fr=1900%3A2005&isSearchRequest=true&ms={car_model}&ref=srp&s=Car&vc=Car&pageNumber={PAGE}&lang=en';
@@ -42,43 +37,52 @@ async function extractCarDataFromPage(page) {
 }
 
 (async () => {
+  const db = getDb();
+  const nowIso = () => new Date().toISOString();
+
+  const getProgressStmt = db.prepare(
+    'SELECT modelName, modelCode, lastPage, totalCars, status FROM stage1_progress WHERE modelName = ?'
+  );
+  const upsertProgressStmt = db.prepare(`
+    INSERT INTO stage1_progress (modelName, modelCode, lastPage, totalCars, status, updatedAt)
+    VALUES (@modelName, @modelCode, @lastPage, @totalCars, @status, @updatedAt)
+    ON CONFLICT(modelName) DO UPDATE SET
+      modelCode = excluded.modelCode,
+      lastPage = excluded.lastPage,
+      totalCars = excluded.totalCars,
+      status = excluded.status,
+      updatedAt = excluded.updatedAt
+  `);
+  const upsertListingStmt = db.prepare(`
+    INSERT INTO listings (modelName, detail_url, car_name, maker, price, image, createdAt, updatedAt)
+    VALUES (@modelName, @detail_url, @car_name, @maker, @price, @image, @createdAt, @updatedAt)
+    ON CONFLICT(detail_url) DO UPDATE SET
+      modelName = excluded.modelName,
+      car_name = excluded.car_name,
+      maker = excluded.maker,
+      price = excluded.price,
+      image = excluded.image,
+      updatedAt = excluded.updatedAt
+  `);
+  const countListingsStmt = db.prepare('SELECT COUNT(*) AS cnt FROM listings WHERE modelName = ?');
+
   const launchOptions = {
     channel: 'chrome',
-    headless: false,
+    headless: true,
   };
 
   console.log(`\n=== ${modelName} (${modelCode}) のスクレイピング開始 ===`);
 
-  // 進捗ファイルと出力ファイルのパス
-  const progressFilePath = path.join(progressDir, `${modelName}_progress.json`);
-  const outputPath = path.join(outputDir, `${modelName}.json`);
-
-  // 既存のデータと進捗を読み込む
-  let carList = [];
-  let startPage = 1;
-  let progressData = { lastPage: 0, totalCars: 0 };
-
-  if (fs.existsSync(outputPath)) {
-    try {
-      const existingData = JSON.parse(fs.readFileSync(outputPath, 'utf-8'));
-      if (Array.isArray(existingData) && existingData.length > 0) {
-        carList = existingData;
-        console.log(`[RESUME] 既存のデータを読み込みました: ${carList.length} 件`);
-      }
-    } catch (err) {
-      console.warn(`[WARN] 既存ファイルの読み込みに失敗しました: ${err.message}`);
-    }
+  const existingProgress = getProgressStmt.get(modelName);
+  if (existingProgress?.status === 'done') {
+    console.log(`[SKIP] ${modelName} is already done in DB`);
+    process.exit(0);
   }
 
-  if (fs.existsSync(progressFilePath)) {
-    try {
-      progressData = JSON.parse(fs.readFileSync(progressFilePath, 'utf-8'));
-      startPage = progressData.lastPage + 1;
-      console.log(`[RESUME] ページ ${startPage} から再開します（最後に処理したページ: ${progressData.lastPage}）`);
-    } catch (err) {
-      console.warn(`[WARN] 進捗ファイルの読み込みに失敗しました: ${err.message}`);
-    }
-  }
+  let startPage = (existingProgress?.lastPage ?? 0) + 1;
+  if (startPage < 1) startPage = 1;
+  let lastPage = existingProgress?.lastPage ?? 0;
+  console.log(`[RESUME] ページ ${startPage} から再開します（最後に処理したページ: ${existingProgress?.lastPage ?? 0}）`);
 
   // ブラウザ起動時のタイムアウトを短縮（30秒）
   let browser;
@@ -89,11 +93,14 @@ async function extractCarDataFromPage(page) {
     ]);
   } catch (err) {
     console.error(`[ERROR] Failed to launch browser for ${modelName}:`, err.message);
-    // 既存のデータを保存してから終了
-    if (carList.length > 0) {
-      fs.writeFileSync(outputPath, JSON.stringify(carList, null, 2));
-      console.log(`[SAVED] 既存のデータを保存しました: ${carList.length} 件`);
-    }
+    upsertProgressStmt.run({
+      modelName,
+      modelCode,
+      lastPage: existingProgress?.lastPage ?? 0,
+      totalCars: existingProgress?.totalCars ?? 0,
+      status: 'failed',
+      updatedAt: nowIso()
+    });
     process.exit(1);
   }
 
@@ -147,27 +154,52 @@ async function extractCarDataFromPage(page) {
       }
 
       consecutiveEmptyPages = 0; // リセット
-      carList.push(...cars);
-      
-      // 各ページ処理後にデータを保存（進捗を失わないように）
-      fs.writeFileSync(outputPath, JSON.stringify(carList, null, 2));
-      
-      // 進捗を保存
-      progressData = { lastPage: pageNum, totalCars: carList.length };
-      fs.writeFileSync(progressFilePath, JSON.stringify(progressData, null, 2));
+
+      const createdAt = nowIso();
+      const updatedAt = createdAt;
+      const tx = db.transaction((items) => {
+        for (const car of items) {
+          if (!car?.detail_url) continue;
+          upsertListingStmt.run({
+            modelName,
+            detail_url: car.detail_url,
+            car_name: car.car_name || null,
+            maker: car.maker || null,
+            price: car.price || null,
+            image: car.image || null,
+            createdAt,
+            updatedAt
+          });
+        }
+      });
+      tx(cars);
+
+      const totalCars = countListingsStmt.get(modelName)?.cnt ?? 0;
+      lastPage = pageNum;
+      upsertProgressStmt.run({
+        modelName,
+        modelCode,
+        lastPage: pageNum,
+        totalCars,
+        status: 'running',
+        updatedAt: nowIso()
+      });
       
       await page.close();
     } catch (err) {
       console.error(`Error on ${modelName} page ${pageNum}:`, err.message);
       await page.close().catch(() => {});
-      
-      // エラーが発生しても、これまでに取得したデータを保存
-      if (carList.length > 0) {
-        fs.writeFileSync(outputPath, JSON.stringify(carList, null, 2));
-        progressData = { lastPage: pageNum - 1, totalCars: carList.length };
-        fs.writeFileSync(progressFilePath, JSON.stringify(progressData, null, 2));
-        console.log(`[SAVED] エラー発生前に ${carList.length} 件のデータを保存しました`);
-      }
+
+      const totalCars = countListingsStmt.get(modelName)?.cnt ?? (existingProgress?.totalCars ?? 0);
+      lastPage = Math.max(0, pageNum - 1);
+      upsertProgressStmt.run({
+        modelName,
+        modelCode,
+        lastPage,
+        totalCars,
+        status: 'failed',
+        updatedAt: nowIso()
+      });
       
       await browser.close().catch(() => {});
       process.exit(1); // batchRunner.jsが進捗管理（再試行）
@@ -176,19 +208,30 @@ async function extractCarDataFromPage(page) {
 
   await browser.close();
   
-  // 進捗ファイルを削除（正常に完了した場合）
-  if (fs.existsSync(progressFilePath)) {
-    fs.unlinkSync(progressFilePath);
-  }
-  
   // 結果が空の場合もエラーとして扱う
-  if (carList.length === 0) {
+  const finalTotal = countListingsStmt.get(modelName)?.cnt ?? 0;
+  if (finalTotal === 0) {
     console.error(`[ERROR] No cars extracted for ${modelName}`);
-    fs.writeFileSync(outputPath, JSON.stringify([], null, 2));
+    upsertProgressStmt.run({
+      modelName,
+      modelCode,
+      lastPage: existingProgress?.lastPage ?? 0,
+      totalCars: 0,
+      status: 'failed',
+      updatedAt: nowIso()
+    });
     process.exit(1);
   }
   
-  fs.writeFileSync(outputPath, JSON.stringify(carList, null, 2));
-  console.log(`${modelName}: 抽出完了 (${carList.length} 件)`);
+  upsertProgressStmt.run({
+    modelName,
+    modelCode,
+    lastPage,
+    totalCars: finalTotal,
+    status: 'done',
+    updatedAt: nowIso()
+  });
+
+  console.log(`${modelName}: 抽出完了 (${finalTotal} 件)`);
   process.exit(0); // batchRunner.jsが進捗管理
 })();

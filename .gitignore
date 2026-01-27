@@ -7,3 +7,12 @@ node_modules/
 /playwright/.cache/
 output
 .DS_Store
+
+# Local SQLite state DB
+state.db
+state.db-wal
+state.db-shm
+
+# Legacy intermediate artifacts (no longer used)
+input/
+extraction_progress/

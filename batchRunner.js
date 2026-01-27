@@ -2,6 +2,8 @@ import fs from 'fs';
 import { spawn } from 'child_process';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { getDb } from './db/index.js';
+import pLimit from 'p-limit';
 
 // ESモジュール用の__filename, __dirname
 const __filename = fileURLToPath(import.meta.url);
@@ -128,9 +130,21 @@ function runStage2() {
 (async () => {
   console.log('=== Stage 1: Starting listings scraping (parallel) ===\n');
   
-  // Run all models in parallel (Stage 1)
-  const stage1Promises = Object.entries(carModels).map(([modelName, modelCode]) => 
-    runModelWithRetry(modelName, modelCode)
+  // Limit maximum concurrent Playwright browsers (Stage 1 launches one browser per model process).
+  // Note: Stage 2 is started only after Stage 1 completes, so they don't overlap.
+  const MAX_PLAYWRIGHT_BROWSERS_RAW =
+    process.env.MAX_PLAYWRIGHT_BROWSERS ?? process.env.STAGE1_CONCURRENCY ?? '2';
+  const MAX_PLAYWRIGHT_BROWSERS = Number.parseInt(MAX_PLAYWRIGHT_BROWSERS_RAW, 10);
+  const maxBrowsers =
+    Number.isFinite(MAX_PLAYWRIGHT_BROWSERS) && MAX_PLAYWRIGHT_BROWSERS > 0 ? MAX_PLAYWRIGHT_BROWSERS : 2;
+
+  console.log(
+    `Max concurrent Playwright browsers: ${maxBrowsers} (set MAX_PLAYWRIGHT_BROWSERS to override)`
+  );
+
+  const limit = pLimit(maxBrowsers);
+  const stage1Promises = Object.entries(carModels).map(([modelName, modelCode]) =>
+    limit(() => runModelWithRetry(modelName, modelCode))
   );
   
   const stage1Results = await Promise.all(stage1Promises);
@@ -140,16 +154,11 @@ function runStage2() {
   
   console.log(`\n=== Stage 1 Complete: ${successful} successful, ${failed} failed ===`);
   
-  // Check if we have any successful listings to process
-  const inputDir = path.join(__dirname, 'input');
-  if (!fs.existsSync(inputDir)) {
-    console.error('\n[ERROR] No input directory found. Stage 1 may have failed completely.');
-    process.exit(1);
-  }
-  
-  const inputFiles = fs.readdirSync(inputDir).filter(f => f.endsWith('.json'));
-  if (inputFiles.length === 0) {
-    console.error('\n[ERROR] No listing files found. Stage 1 may have failed completely.');
+  // Check if we have any successful listings to process (DB-backed)
+  const db = getDb();
+  const totalListings = db.prepare('SELECT COUNT(*) AS cnt FROM listings').get()?.cnt ?? 0;
+  if (totalListings === 0) {
+    console.error('\n[ERROR] No listings found in DB. Stage 1 may have failed completely.');
     process.exit(1);
   }
   

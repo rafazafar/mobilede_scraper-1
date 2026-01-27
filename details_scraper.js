@@ -3,6 +3,7 @@ import { chromium } from 'playwright';
 import fs from 'fs';
 import path from 'path';
 import { publicIpv4 } from 'public-ip';
+import { getDb } from './db/index.js';
 
 // Log Network IP using 'public-ip' lib
 async function logNetworkIp() {
@@ -25,100 +26,58 @@ const HEADERS = [
 
 
 const BATCH_SIZE = 50;
-const SAVE_INTERVAL = 10;
 const MAX_RETRIES_PER_URL = 3;
-
-let failedUrls = [];
-const failedUrlsFile = path.join(outputDir, 'failed_urls.json');
-
-function loadFailedUrls() {
-  try {
-    if (fs.existsSync(failedUrlsFile)) {
-      failedUrls = JSON.parse(fs.readFileSync(failedUrlsFile, 'utf8'));
-      console.log(`失敗URL復元: ${failedUrls.length}件`);
-    }
-  } catch {}
-}
-
-function saveFailedUrls() {
-  fs.writeFileSync(failedUrlsFile, JSON.stringify(failedUrls, null, 2), 'utf8');
-}
 
 let consecutiveEmpty = 0;
 const MAX_CONSECUTIVE_EMPTY = 3;
 
-function loadAllJsonFiles() {
-  const inputDir = path.resolve('./input');
-  if (!fs.existsSync(inputDir)) {
-    console.error('❌ inputフォルダが存在しません');
-    return [];
-  }
-  const allData = [];
-  const files = fs.readdirSync(inputDir);
-  const jsonFiles = files.filter(file => file.endsWith('.json'));
-  
-  console.log(`見つかったJSONファイル: ${jsonFiles.length}個`);
-  for (const file of jsonFiles) {
-    const filePath = path.join(inputDir, file);
-    try {
-      const jsonData = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-      if (Array.isArray(jsonData)) {
-        allData.push(...jsonData);
-        console.log(`${file}: ${jsonData.length}件`);
-      }
-    } catch (e) {
-      console.error(`${file} エラー:`, e.message);
-    }
-  }
-  return allData;
-}
+const db = getDb();
+const nowIso = () => new Date().toISOString();
 
-const carList = loadAllJsonFiles();
-console.log(`合計 ${carList.length}件読み込み完了`);
+const listListingsStmt = db.prepare(`
+  SELECT modelName, detail_url, car_name, maker, price, image
+  FROM listings
+  ORDER BY id
+`);
+const getDetailsStmt = db.prepare('SELECT data_json FROM car_details WHERE detail_url = ?');
+const getStage2Stmt = db.prepare('SELECT status, retries FROM stage2_progress WHERE detail_url = ?');
+const upsertStage2Stmt = db.prepare(`
+  INSERT INTO stage2_progress (detail_url, status, retries, lastError, updatedAt, lastAttemptAt)
+  VALUES (@detail_url, @status, @retries, @lastError, @updatedAt, @lastAttemptAt)
+  ON CONFLICT(detail_url) DO UPDATE SET
+    status = excluded.status,
+    retries = excluded.retries,
+    lastError = excluded.lastError,
+    updatedAt = excluded.updatedAt,
+    lastAttemptAt = excluded.lastAttemptAt
+`);
+const upsertDetailsStmt = db.prepare(`
+  INSERT INTO car_details (detail_url, data_json, scrapedAt)
+  VALUES (@detail_url, @data_json, @scrapedAt)
+  ON CONFLICT(detail_url) DO UPDATE SET
+    data_json = excluded.data_json,
+    scrapedAt = excluded.scrapedAt
+`);
+
+const carList = listListingsStmt.all().map(row => ({
+  car_name: row.car_name || '',
+  price: row.price || '',
+  maker: row.maker || '',
+  image: row.image || '',
+  detail_url: row.detail_url
+}));
+
+console.log(`合計 ${carList.length}件読み込み完了 (DB)`);
 if (carList.length === 0) process.exit(1);
 
 let currentContext = null;
-let currentUserDataDir = null;
 let successCount = 0;
-let saveCount = 0;
 
 // Single persistent browser context folder
 const PERSISTENT_USER_DATA_DIR = path.join(outputDir, 'browser_context');
 
 const csvFilePath = path.resolve(outputDir, `mobilede_output_${Date.now()}.csv`);
 let isFirstWrite = true;
-const progressFilePath = path.resolve(outputDir, 'progress.json');
-
-loadFailedUrls();
-
-
-function loadProgress() {
-  try {
-    if (fs.existsSync(progressFilePath)) {
-      const data = JSON.parse(fs.readFileSync(progressFilePath, 'utf8'));
-      console.log(`進捗復元: ${data.processed}/${carList.length}件`);
-      return data.processed || 0;
-    }
-  } catch {}
-  console.log('進捗ファイルなし → 0から開始');
-  return 0;
-}
-
-function saveProgress(processedIndex) {
-  try {
-    fs.writeFileSync(progressFilePath, JSON.stringify({
-      processed: processedIndex,
-      timestamp: new Date().toISOString(),
-      successCount,
-      failedCount: failedUrls.length,
-      totalCars: carList.length,
-      csvFile: csvFilePath
-    }, null, 2), 'utf8');
-    console.log(`💾 進捗保存: ${processedIndex}/${carList.length}`);
-  } catch (e) {
-    console.error('進捗保存エラー:', e.message);
-  }
-}
 
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
@@ -264,7 +223,6 @@ async function getOrCreateContext() {
   
   const result = await launchBrowser(userDataDir);
   currentContext = result.context;
-  currentUserDataDir = userDataDir;
   console.log(`🆕 コンテキスト作成 (再利用可能フォルダ)`);
   return result;
 }
@@ -281,7 +239,7 @@ async function resetBrowserContext() {
 async function launchBrowser(userDataDir) {
   try {
     const launchOptions = {
-      headless: false,
+      headless: true,
       userDataDir,
       channel: 'chrome',
       args: [
@@ -319,6 +277,17 @@ async function isAccessDenied(response) {
 
 async function fetchCarDataWithRetry(car, currentIndex) {
   let urlRetries = 0;
+  let retriesSoFar = getStage2Stmt.get(car.detail_url)?.retries ?? 0;
+  const recordStage2 = (status, lastError) => {
+    upsertStage2Stmt.run({
+      detail_url: car.detail_url,
+      status,
+      retries: retriesSoFar,
+      lastError: lastError || null,
+      updatedAt: nowIso(),
+      lastAttemptAt: nowIso()
+    });
+  };
   
   while (urlRetries < MAX_RETRIES_PER_URL) {
     urlRetries++;
@@ -326,6 +295,7 @@ async function fetchCarDataWithRetry(car, currentIndex) {
     
     let detailPage = null;
     try {
+      recordStage2('running', null);
       const { context } = await getOrCreateContext();
       detailPage = await context.newPage();
 
@@ -336,6 +306,8 @@ async function fetchCarDataWithRetry(car, currentIndex) {
 
       if (await isAccessDenied(response)) {
         console.warn(`🚫 アクセス拒否`);
+        retriesSoFar++;
+        recordStage2('failed', 'access denied');
         await detailPage.close();
         await sleep(5000);
         continue;
@@ -345,6 +317,8 @@ async function fetchCarDataWithRetry(car, currentIndex) {
       if (!hasContent) {
         consecutiveEmpty++;
         console.warn(`🚫 コンテンツなし (${consecutiveEmpty}/${MAX_CONSECUTIVE_EMPTY})`);
+        retriesSoFar++;
+        recordStage2('failed', 'empty content');
         await detailPage.close();
         if (consecutiveEmpty >= MAX_CONSECUTIVE_EMPTY) {
           await resetBrowserContext();
@@ -359,6 +333,13 @@ async function fetchCarDataWithRetry(car, currentIndex) {
       
       const details = await extractCarDetails(detailPage);
       Object.assign(car, details);
+
+      upsertDetailsStmt.run({
+        detail_url: car.detail_url,
+        data_json: JSON.stringify(details),
+        scrapedAt: nowIso()
+      });
+      recordStage2('ok', null);
       
       await detailPage.close();
       console.log(`✅ 取得成功: ${car.car_name}`);
@@ -366,6 +347,8 @@ async function fetchCarDataWithRetry(car, currentIndex) {
 
     } catch (e) {
       console.warn(`💥 エラー: ${e.message}`);
+      retriesSoFar++;
+      recordStage2('failed', e.message);
       await detailPage?.close().catch(() => {});
       if (e.message.includes('TIMED_OUT') || e.message.includes('net::ERR')) {
         await resetBrowserContext();
@@ -375,13 +358,7 @@ async function fetchCarDataWithRetry(car, currentIndex) {
   }
   
   console.error(`💥 ${MAX_RETRIES_PER_URL}回リトライ失敗 → スキップ: ${car.detail_url}`);
-  failedUrls.push({
-    url: car.detail_url,
-    car_name: car.car_name || '不明',
-    skippedAt: new Date().toISOString(),
-    retries: MAX_RETRIES_PER_URL
-  });
-  saveFailedUrls();
+  recordStage2('failed', 'max retries exceeded');
   return null;
 }
 
@@ -389,28 +366,44 @@ async function fetchCarDataWithRetry(car, currentIndex) {
 (async () => {
 
   await logNetworkIp();
-  const startIndex = loadProgress();
+  const startIndex = 0;
+  let cachedCount = 0;
+  let scrapedCount = 0;
+  let failedCount = 0;
   console.log(`📍 開始: ${startIndex}/${carList.length}`);
 
   try {
     for (let i = startIndex; i < carList.length; i++) {
       const car = carList[i];
+
+      const existing = getDetailsStmt.get(car.detail_url);
+      if (existing?.data_json) {
+        try {
+          Object.assign(car, JSON.parse(existing.data_json));
+        } catch {}
+        cachedCount++;
+        successCount++;
+        appendCarToCsv(car);
+        console.log(`✅ [${i + 1}/${carList.length}] (cached) ${car.car_name} (成功:${successCount})`);
+        if ((i + 1) % BATCH_SIZE === 0) {
+          console.log('🔄 定期リフレッシュ');
+          await resetBrowserContext();
+        }
+        await sleep(3000 + Math.random() * 3000);
+        continue;
+      }
       
       const result = await fetchCarDataWithRetry(car, i);
       
       if (result) {
+        scrapedCount++;
         successCount++;
-        saveCount++;
         appendCarToCsv(result);
         
         console.log(`✅ [${i + 1}/${carList.length}] ${result.car_name} (成功:${successCount})`);
       } else {
+        failedCount++;
         console.log(`⏭️  [${i + 1}/${carList.length}] スキップ`);
-      }
-      
-      if (saveCount >= SAVE_INTERVAL) {
-        saveProgress(i + 1);
-        saveCount = 0;
       }
       
       if ((i + 1) % BATCH_SIZE === 0) {
@@ -422,8 +415,6 @@ async function fetchCarDataWithRetry(car, currentIndex) {
     }
   } finally {
     await safeCloseContext();
-    saveProgress(carList.length);
-    saveFailedUrls();
     
     // Clean up persistent browser context folder (optional - comment out if you want to keep it)
     if (fs.existsSync(PERSISTENT_USER_DATA_DIR)) {
@@ -438,6 +429,8 @@ async function fetchCarDataWithRetry(car, currentIndex) {
   
   console.log(`\n🎉 処理完了！`);
   console.log(`✅ 成功: ${successCount}/${carList.length}件`);
-  console.log(`📋 失敗: ${failedUrls.length}件`);
+  console.log(`📋 失敗: ${failedCount}件`);
+  console.log(`🧠 キャッシュ: ${cachedCount}件`);
+  console.log(`🕷️  新規取得: ${scrapedCount}件`);
   console.log(`📄 CSV: ${path.basename(csvFilePath)} (${HEADERS.length}項目)`);
 })();
