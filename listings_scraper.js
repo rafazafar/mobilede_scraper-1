@@ -1,18 +1,11 @@
 import 'dotenv/config';
-import { chromium } from 'patchright';
+import { chromium } from 'playwright';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const [,, modelName, modelCode, proxyArg] = process.argv;
-
-// プロキシ設定（オプション）
-// batchRunner.jsから渡されたプロキシを使用、なければ直接接続
-let proxyServer = null;
-if (proxyArg) {
-  proxyServer = proxyArg;
-}
+const [,, modelName, modelCode] = process.argv;
 
 const outputDir = path.join(__dirname, 'input');
 const progressDir = path.join(__dirname, 'extraction_progress');
@@ -49,15 +42,12 @@ async function extractCarDataFromPage(page) {
 }
 
 (async () => {
-  // ScraperAPIプロキシの設定
   const launchOptions = {
     channel: 'chrome',
     headless: false,
-    // proxy: { server: SCRAPERAPI_PROXY }
   };
 
   console.log(`\n=== ${modelName} (${modelCode}) のスクレイピング開始 ===`);
-  console.log(`Using ScraperAPI proxy: proxy.scraperapi.com:8002`);
 
   // 進捗ファイルと出力ファイルのパス
   const progressFilePath = path.join(progressDir, `${modelName}_progress.json`);
@@ -120,7 +110,7 @@ async function extractCarDataFromPage(page) {
     console.log(`Fetching page: ${pageNum} -> ${url}`);
 
     try {
-      // タイムアウトを30秒に短縮（プロキシが無効な場合に早く検出）
+      // タイムアウトを30秒に短縮
       await Promise.race([
         page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 }),
         new Promise((_, reject) => setTimeout(() => reject(new Error('Page load timeout')), 30000))
@@ -137,7 +127,7 @@ async function extractCarDataFromPage(page) {
         consecutiveEmptyPages++;
         await page.close();
         if (consecutiveEmptyPages >= MAX_CONSECUTIVE_EMPTY) {
-          throw new Error('Multiple consecutive empty pages - proxy may be blocked or invalid');
+          throw new Error('Multiple consecutive empty pages - content may not be available');
         }
         continue;
       }
@@ -180,7 +170,7 @@ async function extractCarDataFromPage(page) {
       }
       
       await browser.close().catch(() => {});
-      process.exit(1); // batchRunner.jsが進捗管理（次のプロキシで再試行）
+      process.exit(1); // batchRunner.jsが進捗管理（再試行）
     }
   }
 
@@ -191,9 +181,9 @@ async function extractCarDataFromPage(page) {
     fs.unlinkSync(progressFilePath);
   }
   
-  // 結果が空の場合もエラーとして扱う（プロキシがブロックされている可能性）
+  // 結果が空の場合もエラーとして扱う
   if (carList.length === 0) {
-    console.error(`[ERROR] No cars extracted for ${modelName} - proxy may be blocked`);
+    console.error(`[ERROR] No cars extracted for ${modelName}`);
     fs.writeFileSync(outputPath, JSON.stringify([], null, 2));
     process.exit(1);
   }

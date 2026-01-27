@@ -10,15 +10,6 @@ async function logNetworkIp() {
   console.log('Network IP:', ip);
 }
 
-// ScraperAPI設定
-const SCRAPERAPI_KEY = process.env.SCRAPERAPI_KEY;
-if (!SCRAPERAPI_KEY) {
-  console.error('❌ SCRAPERAPI_KEY environment variable is not set');
-  process.exit(1);
-}
-// ScraperAPIプロキシエンドポイント（HTTPS用）
-const SCRAPERAPI_PROXY = `http://scraperapi:${SCRAPERAPI_KEY}@proxy.scraperapi.com:8002`;
-
 const outputDir = path.resolve('./output');
 if (!fs.existsSync(outputDir)) fs.mkdirSync(outputDir, { recursive: true });
 
@@ -86,9 +77,6 @@ const carList = loadAllJsonFiles();
 console.log(`合計 ${carList.length}件読み込み完了`);
 if (carList.length === 0) process.exit(1);
 
-// ScraperAPIを使用するため、プロキシリストは不要
-console.log(`🔑 ScraperAPI使用: proxy.scraperapi.com:8002`);
-
 let currentContext = null;
 let currentUserDataDir = null;
 let successCount = 0;
@@ -131,8 +119,6 @@ function saveProgress(processedIndex) {
     console.error('進捗保存エラー:', e.message);
   }
 }
-
-// ScraperAPIを使用するため、プロキシ管理関数は不要
 
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
@@ -276,10 +262,10 @@ async function getOrCreateContext() {
     fs.mkdirSync(userDataDir, { recursive: true });
   }
   
-  const result = await launchBrowserWithProxy(userDataDir);
+  const result = await launchBrowser(userDataDir);
   currentContext = result.context;
   currentUserDataDir = userDataDir;
-  console.log(`🆕 コンテキスト作成: ScraperAPI (再利用可能フォルダ)`);
+  console.log(`🆕 コンテキスト作成 (再利用可能フォルダ)`);
   return result;
 }
 
@@ -292,13 +278,12 @@ async function resetBrowserContext() {
   // Context will be recreated on next getOrCreateContext() call
 }
 
-async function launchBrowserWithProxy(userDataDir) {
+async function launchBrowser(userDataDir) {
   try {
     const launchOptions = {
       headless: false,
       userDataDir,
       channel: 'chrome',
-      proxy: { server: SCRAPERAPI_PROXY },
       args: [
         '--no-sandbox',
         '--disable-setuid-sandbox',
@@ -314,11 +299,11 @@ async function launchBrowserWithProxy(userDataDir) {
       sleep(30000).then(() => { throw new Error('ブラウザ起動タイムアウト'); })
     ]);
     
-    console.log(`✅ ScraperAPIプロキシ接続成功`);
+    console.log(`✅ ブラウザ起動成功`);
     return { context };
   } catch (e) {
-    console.error(`❌ ScraperAPIプロキシ接続失敗:`, e.message);
-    throw new Error('ScraperAPIプロキシ接続失敗');
+    console.error(`❌ ブラウザ起動失敗:`, e.message);
+    throw new Error('ブラウザ起動失敗');
   }
 }
 
@@ -380,7 +365,7 @@ async function fetchCarDataWithRetry(car, currentIndex) {
       return car;
 
     } catch (e) {
-      console.warn(`💥 ScraperAPIエラー: ${e.message}`);
+      console.warn(`💥 エラー: ${e.message}`);
       await detailPage?.close().catch(() => {});
       if (e.message.includes('TIMED_OUT') || e.message.includes('net::ERR')) {
         await resetBrowserContext();
